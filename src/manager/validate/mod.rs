@@ -274,6 +274,25 @@ pub fn debt_entry_allowed(
     Ok(())
 }
 
+/// Who may delete a transaction: owners and managers any of them, contributors only
+/// the ones they recorded themselves, viewers none.
+pub fn delete_allowed(
+    role: crate::pb::service::budget::BudgetRole,
+    is_creator: bool,
+) -> Result<(), tonic::Status> {
+    use crate::pb::service::budget::BudgetRole;
+    match role {
+        BudgetRole::Owner | BudgetRole::Manager => Ok(()),
+        BudgetRole::Contributor if is_creator => Ok(()),
+        BudgetRole::Contributor => Err(tonic::Status::permission_denied(
+            "Contributors can only delete transactions they recorded",
+        )),
+        _ => Err(tonic::Status::permission_denied(
+            "Requires Contributor role or higher",
+        )),
+    }
+}
+
 /// Saving funds are changed through transfers and portfolio actions only.
 pub fn manual_entry_allowed(
     fund_enabled: bool,

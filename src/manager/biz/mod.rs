@@ -452,7 +452,14 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        let role = self.check_role(user_id, &budget_id, None).await?;
+        let created_by = self
+            .repo
+            .get_entry(entry_id)
+            .await
+            .map_err(|_| Status::not_found("Entry not found"))?
+            .created_by;
+        crate::manager::validate::delete_allowed(role, created_by == user_id)?;
         self.assert_not_transfer_leg(entry_id).await?;
         self.repo
             .delete_entry(entry_id)
