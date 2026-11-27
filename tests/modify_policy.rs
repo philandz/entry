@@ -30,3 +30,21 @@ fn viewers_and_strangers_delete_nothing() {
         );
     }
 }
+
+#[test]
+fn contributors_edit_only_their_own() {
+    use entry::manager::validate::update_allowed;
+    for role in [BudgetRole::Owner, BudgetRole::Manager] {
+        assert!(update_allowed(role, false).is_ok());
+    }
+    assert!(update_allowed(BudgetRole::Contributor, true).is_ok());
+    let err = update_allowed(BudgetRole::Contributor, false).unwrap_err();
+    assert_eq!(err.code(), Code::PermissionDenied);
+    assert!(err.message().contains("edit"));
+    for role in [BudgetRole::Viewer, BudgetRole::Unspecified] {
+        assert_eq!(
+            update_allowed(role, true).unwrap_err().code(),
+            Code::PermissionDenied
+        );
+    }
+}

@@ -91,24 +91,6 @@ impl EntryBiz {
         Ok(())
     }
 
-    async fn assert_contributor(
-        &self,
-        budget_id: &str,
-        user_id: &str,
-        user_type: Option<&str>,
-    ) -> Result<(), Status> {
-        let role = self.check_role(user_id, budget_id, user_type).await?;
-        if !matches!(
-            role,
-            BudgetRole::Owner | BudgetRole::Manager | BudgetRole::Contributor
-        ) {
-            return Err(Status::permission_denied(
-                "Requires Contributor role or higher",
-            ));
-        }
-        Ok(())
-    }
-
     /// Contributor check for manual income/expense creation. Once the saving fund model is on,
     /// Saving budgets only change through transfers and portfolio actions.
     async fn assert_manual_entry_allowed(
@@ -241,7 +223,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         let db = self
             .repo
             .update_recurrence_rule(entry_id, rule)
@@ -404,6 +387,24 @@ impl EntryBiz {
         }
     }
 
+    /// Role check for editing an existing transaction: owners/managers any, contributors only
+    /// the ones they recorded.
+    async fn assert_can_edit_entry(
+        &self,
+        user_id: &str,
+        budget_id: &str,
+        entry_id: &str,
+    ) -> Result<(), Status> {
+        let role = self.check_role(user_id, budget_id, None).await?;
+        let created_by = self
+            .repo
+            .get_entry(entry_id)
+            .await
+            .map_err(|_| Status::not_found("Entry not found"))?
+            .created_by;
+        crate::manager::validate::update_allowed(role, created_by == user_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn update_entry(
         &self,
@@ -426,7 +427,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         self.assert_not_transfer_leg(entry_id).await?;
         let db = self
             .repo
@@ -752,7 +754,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         let db = self
             .repo
             .attach_file(entry_id, file_id, file_name, user_id)
@@ -778,7 +781,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, &entry_id)
+            .await?;
         self.repo
             .remove_attachment(attachment_id)
             .await
