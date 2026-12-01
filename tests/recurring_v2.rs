@@ -212,3 +212,40 @@ async fn setting_a_rule_schedules_from_today_without_backfill() {
     let cancelled = repo.update_recurrence_rule(&e.id, None).await.unwrap();
     assert_eq!(cancelled.next_occurrence, None);
 }
+
+#[tokio::test]
+#[ignore = "requires DATABASE_URL (MySQL); run with --ignored"]
+async fn list_recurring_returns_only_live_templates_of_the_budgets() {
+    let _g = LOCK.lock().await;
+    let (repo, _pool) = setup().await;
+    let (b1, b2, other) = (uuid(), uuid(), uuid());
+    let t1 = template(&repo, &b1, "2026-01-20", "FREQ=MONTHLY").await;
+    let t2 = template(&repo, &b2, "2026-01-05", "FREQ=MONTHLY").await;
+    let gone = template(&repo, &b1, "2026-01-01", "FREQ=WEEKLY").await;
+    repo.update_recurrence_rule(&gone, None).await.unwrap();
+    template(&repo, &other, "2026-01-01", "FREQ=DAILY").await;
+    repo.create_entry(
+        &b1,
+        None,
+        EntryKind::Expense,
+        1,
+        "one-off",
+        "2026-01-02",
+        &[],
+        None,
+        "user-1",
+    )
+    .await
+    .unwrap();
+
+    let ids: Vec<String> = repo
+        .list_recurring(&[b1.clone(), b2.clone()])
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    // soonest next occurrence first: b2 (05/02) before b1 (20/02)
+    assert_eq!(ids, vec![t2, t1]);
+    assert!(repo.list_recurring(&[]).await.unwrap().is_empty());
+}

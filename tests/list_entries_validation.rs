@@ -157,3 +157,14 @@ fn list_range_allows_a_year_and_refuses_more() {
     assert!(range_max_days("2026-01-01", "", LIST_MAX_RANGE_DAYS).is_ok());
     assert!(range_max_days("", "", LIST_MAX_RANGE_DAYS).is_ok());
 }
+
+#[test]
+fn list_recurring_budget_ids_are_bounded() {
+    use entry::manager::validate::{recurring_budget_ids, LIST_RECURRING_MAX_BUDGETS};
+    let id = || uuid::Uuid::new_v4().to_string();
+    assert!(recurring_budget_ids(&[]).is_err());
+    assert!(recurring_budget_ids(&["nope".to_string()]).is_err());
+    assert!(recurring_budget_ids(&[id()]).is_ok());
+    let many: Vec<String> = (0..=LIST_RECURRING_MAX_BUDGETS).map(|_| id()).collect();
+    assert!(recurring_budget_ids(&many).is_err());
+}
