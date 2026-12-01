@@ -809,3 +809,20 @@ impl EntryBiz {
         Ok(rows.into_iter().map(map_attachment).collect())
     }
 }
+
+impl crate::manager::scheduler::RecurringGuard for EntryBiz {
+    /// Same rule as recording an entry by hand (plan 2026-12-01 M0.2, R5): the template's
+    /// creator must still be Contributor or above, and the budget type must accept manual
+    /// entries. Any error (budget gone, network) skips this tick for the template.
+    fn allows<'a>(
+        &'a self,
+        budget_id: &'a str,
+        user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.assert_manual_entry_allowed(budget_id, user_id, None)
+                .await
+                .is_ok()
+        })
+    }
+}
