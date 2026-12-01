@@ -20,6 +20,7 @@ use tracing::{error, info, warn};
 use crate::converters::kind_from_db;
 use crate::manager::repository::{EntryRepository, SpawnOutcome};
 
+pub mod audit;
 pub mod rule;
 
 /// Most occurrences one template may catch up on in a single tick (v2).
