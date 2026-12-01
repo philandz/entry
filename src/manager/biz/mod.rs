@@ -233,6 +233,24 @@ impl EntryBiz {
         Ok(map_entry(db))
     }
 
+    /// Recurring templates of the given budgets; the caller must be a member of each.
+    pub async fn list_recurring(
+        &self,
+        user_id: &str,
+        budget_ids: &[String],
+        user_type: Option<&str>,
+    ) -> Result<Vec<Entry>, Status> {
+        for bid in budget_ids {
+            self.assert_member(bid, user_id, user_type).await?;
+        }
+        let rows = self
+            .repo
+            .list_recurring(budget_ids)
+            .await
+            .map_err(Self::internal)?;
+        Ok(rows.into_iter().map(map_entry).collect())
+    }
+
     pub async fn cancel_recurrence(&self, user_id: &str, entry_id: &str) -> Result<Entry, Status> {
         self.update_recurrence_rule(user_id, entry_id, None).await
     }

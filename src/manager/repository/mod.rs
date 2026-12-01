@@ -803,6 +803,35 @@ impl EntryRepository {
         Ok(n == 1)
     }
 
+    /// Active recurring templates of the given budgets, soonest next occurrence first.
+    pub async fn list_recurring(&self, budget_ids: &[String]) -> Result<Vec<DbEntry>> {
+        if budget_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let placeholders = vec!["?"; budget_ids.len()].join(",");
+        let sql = format!(
+            "SELECT e.id, e.budget_id, e.category_id, e.kind, e.amount_minor, e.description,
+                    DATE_FORMAT(e.entry_date, '%Y-%m-%d') AS entry_date,
+                    e.tags, e.notes, e.is_recurring, e.recurrence_rule,
+                    DATE_FORMAT(e.next_occurrence, '%Y-%m-%d') AS next_occurrence,
+                    e.split_group_id, e.split_total, e.transfer_group_id, e.counterparty_budget_id, e.counterparty_kind,
+                    e.created_by, e.created_at, e.updated_at, e.deleted_at,
+                    0 AS has_attachment
+             FROM entries e
+             WHERE e.is_recurring = TRUE
+               AND e.recurrence_rule IS NOT NULL
+               AND e.deleted_at IS NULL
+               AND e.budget_id IN ({placeholders})
+             ORDER BY e.next_occurrence IS NULL, e.next_occurrence, e.description
+             LIMIT 500"
+        );
+        let mut q = sqlx::query_as::<_, DbEntry>(&sql);
+        for id in budget_ids {
+            q = q.bind(id);
+        }
+        Ok(q.fetch_all(&self.pool).await?)
+    }
+
     /// Returns all active recurring entries whose next_occurrence <= today
     pub async fn list_due_recurring(&self, today: &str) -> Result<Vec<DbEntry>> {
         let rows = sqlx::query_as::<_, DbEntry>(

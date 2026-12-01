@@ -119,6 +119,17 @@ pub fn repeated_ids(ids: &[String], field: &str, max: usize) -> Result<(), Statu
     Ok(())
 }
 
+/// Max number of budgets accepted by `ListRecurring`.
+pub const LIST_RECURRING_MAX_BUDGETS: usize = 50;
+
+/// `ListRecurring` needs 1..=50 valid budget ids.
+pub fn recurring_budget_ids(ids: &[String]) -> Result<(), Status> {
+    if ids.is_empty() {
+        return Err(Status::invalid_argument("budget_ids is required"));
+    }
+    repeated_ids(ids, "budget_ids", LIST_RECURRING_MAX_BUDGETS)
+}
+
 /// Max number of budgets and max span accepted by `GetPeriodTotals`.
 pub const PERIOD_TOTALS_MAX_BUDGETS: usize = 200;
 pub const PERIOD_TOTALS_MAX_DAYS: i64 = 3660;
