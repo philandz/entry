@@ -49,5 +49,17 @@ DATABASE_URL=mysql://user:pass@127.0.0.1:3306/philandz \
   cargo test --test recurring_v2 -- --ignored                # scheduler v2 against MySQL
 ```
 
+Before turning v2 on, audit what v1 has written (read-only, prints Markdown):
+
+```bash
+DATABASE_URL=mysql://user:pass@host:3306/philandz \
+  cargo run --bin check_recurring -- [--today YYYY-MM-DD] [--budget <id>] > recurring-report.md
+```
+
+It lists, per template, the first occurrence recorded twice, two entries in one period, entries
+on a drifted date and missing periods. Entries are matched to a template by budget, kind, amount,
+description and creator, so hand-typed entries with the same fields are counted too: review the
+report and fix data in the app; the tool never writes.
+
 Rollout: run with `RECURRING_V2=1` on the local stack first, then on the homelab. Unset it to go
 back to v1; no migration is involved.
