@@ -295,6 +295,69 @@ impl EntryRepository {
     }
 
     // -----------------------------------------------------------------------
+    // Import keys (quick add retries)
+    // -----------------------------------------------------------------------
+
+    /// Claims `key` for this budget. False when someone already holds it.
+    pub async fn reserve_import_key(
+        &self,
+        budget_id: &str,
+        key: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "INSERT IGNORE INTO entry_import_keys (budget_id, client_key, entry_id, created_at) \
+             VALUES (?, ?, '', UNIX_TIMESTAMP())",
+        )
+        .bind(budget_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The entry a key produced; `Some("")` while its first request is still writing.
+    pub async fn import_key_entry(
+        &self,
+        budget_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT entry_id FROM entry_import_keys WHERE budget_id = ? AND client_key = ?",
+        )
+        .bind(budget_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    pub async fn finish_import_key(
+        &self,
+        budget_id: &str,
+        key: &str,
+        entry_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE entry_import_keys SET entry_id = ? WHERE budget_id = ? AND client_key = ?",
+        )
+        .bind(entry_id)
+        .bind(budget_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+    }
+
+    /// Frees a key whose write failed, so the corrected row can be sent again.
+    pub async fn release_import_key(&self, budget_id: &str, key: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM entry_import_keys WHERE budget_id = ? AND client_key = ? AND entry_id = ''")
+            .bind(budget_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+    }
+
+    // -----------------------------------------------------------------------
     // Entry CRUD
     // -----------------------------------------------------------------------
 

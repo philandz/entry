@@ -582,6 +582,18 @@ impl EntryBiz {
                 errors += 1;
                 continue;
             }
+            // The column is TEXT: past 65,535 bytes the database refuses the row with an SQL
+            // error; say what is wrong instead.
+            if row.description.len() > 65_535 || row.notes.len() > 65_535 {
+                results.push(BulkImportRowResult {
+                    row_index: i as i32,
+                    success: false,
+                    error: "description or notes too long".to_string(),
+                    entry_id: String::new(),
+                });
+                errors += 1;
+                continue;
+            }
             if row.amount <= 0 || row.entry_date.is_empty() {
                 results.push(BulkImportRowResult {
                     row_index: i as i32,
@@ -602,6 +614,56 @@ impl EntryBiz {
             } else {
                 Some(row.notes.as_str())
             };
+            // Retried row: hand back what the first attempt stored instead of a second entry.
+            let key = row.client_key.trim();
+            if !key.is_empty() {
+                let fail = |error: &str| BulkImportRowResult {
+                    row_index: i as i32,
+                    success: false,
+                    error: error.to_string(),
+                    entry_id: String::new(),
+                };
+                if key.len() > 64
+                    || !key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    results.push(fail(
+                        "client_key must be up to 64 characters of [A-Za-z0-9_-]",
+                    ));
+                    errors += 1;
+                    continue;
+                }
+                let reserved = self
+                    .repo
+                    .reserve_import_key(budget_id, key)
+                    .await
+                    .map_err(Self::internal)?;
+                if !reserved {
+                    match self
+                        .repo
+                        .import_key_entry(budget_id, key)
+                        .await
+                        .map_err(Self::internal)?
+                    {
+                        Some(entry_id) if !entry_id.is_empty() => {
+                            results.push(BulkImportRowResult {
+                                row_index: i as i32,
+                                success: true,
+                                error: String::new(),
+                                entry_id,
+                            });
+                            imported += 1;
+                        }
+                        _ => {
+                            results
+                                .push(fail("this row is still being saved; try again in a moment"));
+                            errors += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
             match self
                 .repo
                 .create_entry(
@@ -618,6 +680,12 @@ impl EntryBiz {
                 .await
             {
                 Ok(db) => {
+                    if !key.is_empty() {
+                        self.repo
+                            .finish_import_key(budget_id, key, &db.id)
+                            .await
+                            .map_err(Self::internal)?;
+                    }
                     results.push(BulkImportRowResult {
                         row_index: i as i32,
                         success: true,
@@ -627,6 +695,9 @@ impl EntryBiz {
                     imported += 1;
                 }
                 Err(e) => {
+                    if !key.is_empty() {
+                        let _ = self.repo.release_import_key(budget_id, key).await;
+                    }
                     results.push(BulkImportRowResult {
                         row_index: i as i32,
                         success: false,
