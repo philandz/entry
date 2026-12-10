@@ -119,6 +119,17 @@ pub fn repeated_ids(ids: &[String], field: &str, max: usize) -> Result<(), Statu
     Ok(())
 }
 
+/// Max number of budgets accepted by `ListRecurring`.
+pub const LIST_RECURRING_MAX_BUDGETS: usize = 50;
+
+/// `ListRecurring` needs 1..=50 valid budget ids.
+pub fn recurring_budget_ids(ids: &[String]) -> Result<(), Status> {
+    if ids.is_empty() {
+        return Err(Status::invalid_argument("budget_ids is required"));
+    }
+    repeated_ids(ids, "budget_ids", LIST_RECURRING_MAX_BUDGETS)
+}
+
 /// Max number of budgets and max span accepted by `GetPeriodTotals`.
 pub const PERIOD_TOTALS_MAX_BUDGETS: usize = 200;
 pub const PERIOD_TOTALS_MAX_DAYS: i64 = 3660;
@@ -272,6 +283,47 @@ pub fn debt_entry_allowed(
         ));
     }
     Ok(())
+}
+
+fn modify_allowed(
+    role: crate::pb::service::budget::BudgetRole,
+    is_creator: bool,
+    own_only_message: &'static str,
+) -> Result<(), tonic::Status> {
+    use crate::pb::service::budget::BudgetRole;
+    match role {
+        BudgetRole::Owner | BudgetRole::Manager => Ok(()),
+        BudgetRole::Contributor if is_creator => Ok(()),
+        BudgetRole::Contributor => Err(tonic::Status::permission_denied(own_only_message)),
+        _ => Err(tonic::Status::permission_denied(
+            "Requires Contributor role or higher",
+        )),
+    }
+}
+
+/// Who may delete a transaction: owners and managers any of them, contributors only
+/// the ones they recorded themselves, viewers none.
+pub fn delete_allowed(
+    role: crate::pb::service::budget::BudgetRole,
+    is_creator: bool,
+) -> Result<(), tonic::Status> {
+    modify_allowed(
+        role,
+        is_creator,
+        "Contributors can only delete transactions they recorded",
+    )
+}
+
+/// Who may edit a transaction (fields, recurrence, attachments): same rule as delete.
+pub fn update_allowed(
+    role: crate::pb::service::budget::BudgetRole,
+    is_creator: bool,
+) -> Result<(), tonic::Status> {
+    modify_allowed(
+        role,
+        is_creator,
+        "Contributors can only edit transactions they recorded",
+    )
 }
 
 /// Saving funds are changed through transfers and portfolio actions only.
