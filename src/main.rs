@@ -43,12 +43,7 @@ async fn main() -> anyhow::Result<()> {
 
     let repo = Arc::new(repo);
 
-    // Spawn recurring entry scheduler (runs every hour)
     let scheduler_repo = Arc::clone(&repo);
-    tokio::spawn(async move {
-        scheduler::run(scheduler_repo).await;
-    });
-    tracing::info!("Recurring entry scheduler started");
 
     // Notifications (plan 2026-11-09): off unless NOTIFY_PUBLISH_ENABLED.
     let (_notify_shutdown_tx, notify_shutdown_rx) = tokio::sync::watch::channel(false);
@@ -74,6 +69,15 @@ async fn main() -> anyhow::Result<()> {
         tracing::info!("notification publishing enabled");
     }
     let biz = Arc::new(biz);
+
+    // Spawn recurring entry scheduler (runs every hour). RECURRING_V2 re-checks the
+    // creator's permission through EntryBiz before each spawn.
+    let guard: Arc<dyn scheduler::RecurringGuard> = biz.clone();
+    tokio::spawn(async move {
+        scheduler::run(scheduler_repo, guard).await;
+    });
+    tracing::info!("Recurring entry scheduler started");
+
     let grpc_handler = EntryHandler::new(biz);
 
     let grpc_addr: SocketAddr = format!("{grpc_host}:{grpc_port}").parse()?;

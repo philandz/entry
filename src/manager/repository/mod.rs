@@ -11,6 +11,16 @@ pub struct EntryRepository {
     pool: MySqlPool,
 }
 
+/// Result of [`EntryRepository::spawn_occurrence`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    /// The occurrence was recorded as a new entry (its id).
+    Created(String),
+    /// The template no longer points at this occurrence (another run handled it,
+    /// or it was edited/cancelled meanwhile); nothing was written.
+    AlreadyHandled,
+}
+
 fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -285,6 +295,69 @@ impl EntryRepository {
     }
 
     // -----------------------------------------------------------------------
+    // Import keys (quick add retries)
+    // -----------------------------------------------------------------------
+
+    /// Claims `key` for this budget. False when someone already holds it.
+    pub async fn reserve_import_key(
+        &self,
+        budget_id: &str,
+        key: &str,
+    ) -> Result<bool, sqlx::Error> {
+        let done = sqlx::query(
+            "INSERT IGNORE INTO entry_import_keys (budget_id, client_key, entry_id, created_at) \
+             VALUES (?, ?, '', UNIX_TIMESTAMP())",
+        )
+        .bind(budget_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// The entry a key produced; `Some("")` while its first request is still writing.
+    pub async fn import_key_entry(
+        &self,
+        budget_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT entry_id FROM entry_import_keys WHERE budget_id = ? AND client_key = ?",
+        )
+        .bind(budget_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+    }
+
+    pub async fn finish_import_key(
+        &self,
+        budget_id: &str,
+        key: &str,
+        entry_id: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE entry_import_keys SET entry_id = ? WHERE budget_id = ? AND client_key = ?",
+        )
+        .bind(entry_id)
+        .bind(budget_id)
+        .bind(key)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+    }
+
+    /// Frees a key whose write failed, so the corrected row can be sent again.
+    pub async fn release_import_key(&self, budget_id: &str, key: &str) -> Result<(), sqlx::Error> {
+        sqlx::query("DELETE FROM entry_import_keys WHERE budget_id = ? AND client_key = ? AND entry_id = ''")
+            .bind(budget_id)
+            .bind(key)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+    }
+
+    // -----------------------------------------------------------------------
     // Entry CRUD
     // -----------------------------------------------------------------------
 
@@ -338,11 +411,15 @@ impl EntryRepository {
         let now = Utc::now().naive_utc();
         let tags_str = tags.join(",");
         let is_recurring = recurrence_rule.is_some();
-        // Compute next_occurrence from entry_date + rule (simple: same as entry_date for first insert)
-        let next_occ = if is_recurring {
-            Some(entry_date.to_string())
-        } else {
-            None
+        // v1: next_occurrence = the template's own date, which made the scheduler record the
+        // first occurrence a second time. v2 (RECURRING_V2): the occurrence after the template.
+        let next_occ = match recurrence_rule {
+            Some(rule) if crate::manager::scheduler::rule::v2_enabled() => {
+                crate::manager::scheduler::rule::next_period_str(entry_date, rule, entry_date)
+                    .or_else(|| Some(entry_date.to_string()))
+            }
+            Some(_) => Some(entry_date.to_string()),
+            None => None,
         };
         sqlx::query(
             "INSERT INTO entries (id, budget_id, category_id, kind, amount_minor, description, entry_date, tags, notes, is_recurring, recurrence_rule, next_occurrence, split_group_id, split_total, created_by, created_at, updated_at)
@@ -681,6 +758,9 @@ impl EntryRepository {
         entry_id: &str,
         rule: Option<&str>,
     ) -> Result<DbEntry> {
+        if crate::manager::scheduler::rule::v2_enabled() {
+            return self.update_recurrence_rule_v2(entry_id, rule).await;
+        }
         let now = Utc::now().naive_utc();
         let is_recurring = rule.is_some();
         sqlx::query(
@@ -689,6 +769,130 @@ impl EntryRepository {
         .bind(rule).bind(is_recurring).bind(now).bind(entry_id)
         .execute(&self.pool).await?;
         self.get_entry(entry_id).await
+    }
+
+    /// v2: setting a rule also schedules the first occurrence from today on (anchored on the
+    /// entry's date, no backfill of past periods); cancelling clears next_occurrence.
+    async fn update_recurrence_rule_v2(
+        &self,
+        entry_id: &str,
+        rule: Option<&str>,
+    ) -> Result<DbEntry> {
+        use crate::manager::scheduler::rule as r;
+        let now = Utc::now().naive_utc();
+        let next = match rule {
+            Some(rrule) => {
+                let entry = self.get_entry(entry_id).await?;
+                let today = crate::manager::scheduler::today_vn();
+                let yesterday = chrono::NaiveDate::parse_from_str(&today, "%Y-%m-%d")
+                    .ok()
+                    .and_then(|d| d.pred_opt())
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or(today);
+                let after = std::cmp::max(entry.entry_date.clone(), yesterday);
+                r::next_after_str(&entry.entry_date, rrule, &after)
+            }
+            None => None,
+        };
+        sqlx::query(
+            "UPDATE entries SET recurrence_rule = ?, is_recurring = ?, next_occurrence = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL"
+        )
+        .bind(rule).bind(rule.is_some()).bind(next.as_deref()).bind(now).bind(entry_id)
+        .execute(&self.pool).await?;
+        self.get_entry(entry_id).await
+    }
+
+    /// Records one due occurrence of a recurring template and advances the template, in one
+    /// transaction. The advance only applies while the template still points at `occ`, so a
+    /// concurrent run, a crash between the two writes, or an edit meanwhile never duplicates it.
+    pub async fn spawn_occurrence(
+        &self,
+        template: &DbEntry,
+        occ: &str,
+        next: &str,
+    ) -> Result<SpawnOutcome> {
+        let now = Utc::now().naive_utc();
+        let mut tx = self.pool.begin().await?;
+        let advanced = sqlx::query(
+            "UPDATE entries SET next_occurrence = ?, updated_at = ?
+             WHERE id = ? AND next_occurrence = ? AND is_recurring = TRUE AND deleted_at IS NULL",
+        )
+        .bind(next)
+        .bind(now)
+        .bind(&template.id)
+        .bind(occ)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if advanced == 0 {
+            tx.rollback().await?;
+            return Ok(SpawnOutcome::AlreadyHandled);
+        }
+        let id = new_id();
+        sqlx::query(
+            "INSERT INTO entries (id, budget_id, category_id, kind, amount_minor, description, entry_date, tags, notes, is_recurring, recurrence_rule, next_occurrence, split_group_id, split_total, created_by, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, FALSE, NULL, NULL, NULL, NULL, ?, ?, ?)"
+        )
+        .bind(&id).bind(&template.budget_id).bind(template.category_id.as_deref())
+        .bind(&template.kind).bind(template.amount_minor).bind(&template.description)
+        .bind(occ).bind(template.tags.as_deref().filter(|t| !t.is_empty()))
+        .bind(template.notes.as_deref()).bind(&template.created_by).bind(now).bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(SpawnOutcome::Created(id))
+    }
+
+    /// Moves a template's next_occurrence from `from` to `to` only if it is still `from`.
+    /// Returns whether the row changed.
+    pub async fn advance_next_occurrence_if(
+        &self,
+        entry_id: &str,
+        from: &str,
+        to: &str,
+    ) -> Result<bool> {
+        let now = Utc::now().naive_utc();
+        let n = sqlx::query(
+            "UPDATE entries SET next_occurrence = ?, updated_at = ?
+             WHERE id = ? AND next_occurrence = ? AND deleted_at IS NULL",
+        )
+        .bind(to)
+        .bind(now)
+        .bind(entry_id)
+        .bind(from)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(n == 1)
+    }
+
+    /// Active recurring templates of the given budgets, soonest next occurrence first.
+    pub async fn list_recurring(&self, budget_ids: &[String]) -> Result<Vec<DbEntry>> {
+        if budget_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let placeholders = vec!["?"; budget_ids.len()].join(",");
+        let sql = format!(
+            "SELECT e.id, e.budget_id, e.category_id, e.kind, e.amount_minor, e.description,
+                    DATE_FORMAT(e.entry_date, '%Y-%m-%d') AS entry_date,
+                    e.tags, e.notes, e.is_recurring, e.recurrence_rule,
+                    DATE_FORMAT(e.next_occurrence, '%Y-%m-%d') AS next_occurrence,
+                    e.split_group_id, e.split_total, e.transfer_group_id, e.counterparty_budget_id, e.counterparty_kind,
+                    e.created_by, e.created_at, e.updated_at, e.deleted_at,
+                    0 AS has_attachment
+             FROM entries e
+             WHERE e.is_recurring = TRUE
+               AND e.recurrence_rule IS NOT NULL
+               AND e.deleted_at IS NULL
+               AND e.budget_id IN ({placeholders})
+             ORDER BY e.next_occurrence IS NULL, e.next_occurrence, e.description
+             LIMIT 500"
+        );
+        let mut q = sqlx::query_as::<_, DbEntry>(&sql);
+        for id in budget_ids {
+            q = q.bind(id);
+        }
+        Ok(q.fetch_all(&self.pool).await?)
     }
 
     /// Returns all active recurring entries whose next_occurrence <= today

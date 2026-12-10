@@ -41,6 +41,8 @@ use crate::pb::service::entry::{
     ListCommentsResponse,
     ListEntriesRequest,
     ListEntriesResponse,
+    ListRecurringRequest,
+    ListRecurringResponse,
     ListSplitLegsRequest,
     ListSplitLegsResponse,
     PeriodTotalsRequest,
@@ -470,6 +472,21 @@ impl EntryService for EntryHandler {
         let req = request.into_inner();
         let entry = self.biz.cancel_recurrence(&user_id, &req.entry_id).await?;
         Ok(Response::new(entry))
+    }
+
+    async fn list_recurring(
+        &self,
+        request: Request<ListRecurringRequest>,
+    ) -> Result<Response<ListRecurringResponse>, Status> {
+        let user_id = validate::user_id_from_metadata(request.metadata())?;
+        let user_type = validate::user_type_from_metadata(request.metadata());
+        let req = request.into_inner();
+        validate::recurring_budget_ids(&req.budget_ids)?;
+        let items = self
+            .biz
+            .list_recurring(&user_id, &req.budget_ids, user_type.as_deref())
+            .await?;
+        Ok(Response::new(ListRecurringResponse { items }))
     }
 
     // -----------------------------------------------------------------------

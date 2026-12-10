@@ -91,24 +91,6 @@ impl EntryBiz {
         Ok(())
     }
 
-    async fn assert_contributor(
-        &self,
-        budget_id: &str,
-        user_id: &str,
-        user_type: Option<&str>,
-    ) -> Result<(), Status> {
-        let role = self.check_role(user_id, budget_id, user_type).await?;
-        if !matches!(
-            role,
-            BudgetRole::Owner | BudgetRole::Manager | BudgetRole::Contributor
-        ) {
-            return Err(Status::permission_denied(
-                "Requires Contributor role or higher",
-            ));
-        }
-        Ok(())
-    }
-
     /// Contributor check for manual income/expense creation. Once the saving fund model is on,
     /// Saving budgets only change through transfers and portfolio actions.
     async fn assert_manual_entry_allowed(
@@ -241,13 +223,32 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         let db = self
             .repo
             .update_recurrence_rule(entry_id, rule)
             .await
             .map_err(Self::internal)?;
         Ok(map_entry(db))
+    }
+
+    /// Recurring templates of the given budgets; the caller must be a member of each.
+    pub async fn list_recurring(
+        &self,
+        user_id: &str,
+        budget_ids: &[String],
+        user_type: Option<&str>,
+    ) -> Result<Vec<Entry>, Status> {
+        for bid in budget_ids {
+            self.assert_member(bid, user_id, user_type).await?;
+        }
+        let rows = self
+            .repo
+            .list_recurring(budget_ids)
+            .await
+            .map_err(Self::internal)?;
+        Ok(rows.into_iter().map(map_entry).collect())
     }
 
     pub async fn cancel_recurrence(&self, user_id: &str, entry_id: &str) -> Result<Entry, Status> {
@@ -404,6 +405,24 @@ impl EntryBiz {
         }
     }
 
+    /// Role check for editing an existing transaction: owners/managers any, contributors only
+    /// the ones they recorded.
+    async fn assert_can_edit_entry(
+        &self,
+        user_id: &str,
+        budget_id: &str,
+        entry_id: &str,
+    ) -> Result<(), Status> {
+        let role = self.check_role(user_id, budget_id, None).await?;
+        let created_by = self
+            .repo
+            .get_entry(entry_id)
+            .await
+            .map_err(|_| Status::not_found("Entry not found"))?
+            .created_by;
+        crate::manager::validate::update_allowed(role, created_by == user_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn update_entry(
         &self,
@@ -426,7 +445,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         self.assert_not_transfer_leg(entry_id).await?;
         let db = self
             .repo
@@ -452,7 +472,14 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        let role = self.check_role(user_id, &budget_id, None).await?;
+        let created_by = self
+            .repo
+            .get_entry(entry_id)
+            .await
+            .map_err(|_| Status::not_found("Entry not found"))?
+            .created_by;
+        crate::manager::validate::delete_allowed(role, created_by == user_id)?;
         self.assert_not_transfer_leg(entry_id).await?;
         self.repo
             .delete_entry(entry_id)
@@ -555,6 +582,18 @@ impl EntryBiz {
                 errors += 1;
                 continue;
             }
+            // The column is TEXT: past 65,535 bytes the database refuses the row with an SQL
+            // error; say what is wrong instead.
+            if row.description.len() > 65_535 || row.notes.len() > 65_535 {
+                results.push(BulkImportRowResult {
+                    row_index: i as i32,
+                    success: false,
+                    error: "description or notes too long".to_string(),
+                    entry_id: String::new(),
+                });
+                errors += 1;
+                continue;
+            }
             if row.amount <= 0 || row.entry_date.is_empty() {
                 results.push(BulkImportRowResult {
                     row_index: i as i32,
@@ -575,6 +614,56 @@ impl EntryBiz {
             } else {
                 Some(row.notes.as_str())
             };
+            // Retried row: hand back what the first attempt stored instead of a second entry.
+            let key = row.client_key.trim();
+            if !key.is_empty() {
+                let fail = |error: &str| BulkImportRowResult {
+                    row_index: i as i32,
+                    success: false,
+                    error: error.to_string(),
+                    entry_id: String::new(),
+                };
+                if key.len() > 64
+                    || !key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                {
+                    results.push(fail(
+                        "client_key must be up to 64 characters of [A-Za-z0-9_-]",
+                    ));
+                    errors += 1;
+                    continue;
+                }
+                let reserved = self
+                    .repo
+                    .reserve_import_key(budget_id, key)
+                    .await
+                    .map_err(Self::internal)?;
+                if !reserved {
+                    match self
+                        .repo
+                        .import_key_entry(budget_id, key)
+                        .await
+                        .map_err(Self::internal)?
+                    {
+                        Some(entry_id) if !entry_id.is_empty() => {
+                            results.push(BulkImportRowResult {
+                                row_index: i as i32,
+                                success: true,
+                                error: String::new(),
+                                entry_id,
+                            });
+                            imported += 1;
+                        }
+                        _ => {
+                            results
+                                .push(fail("this row is still being saved; try again in a moment"));
+                            errors += 1;
+                        }
+                    }
+                    continue;
+                }
+            }
             match self
                 .repo
                 .create_entry(
@@ -591,6 +680,12 @@ impl EntryBiz {
                 .await
             {
                 Ok(db) => {
+                    if !key.is_empty() {
+                        self.repo
+                            .finish_import_key(budget_id, key, &db.id)
+                            .await
+                            .map_err(Self::internal)?;
+                    }
                     results.push(BulkImportRowResult {
                         row_index: i as i32,
                         success: true,
@@ -600,6 +695,9 @@ impl EntryBiz {
                     imported += 1;
                 }
                 Err(e) => {
+                    if !key.is_empty() {
+                        let _ = self.repo.release_import_key(budget_id, key).await;
+                    }
                     results.push(BulkImportRowResult {
                         row_index: i as i32,
                         success: false,
@@ -745,7 +843,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, entry_id)
+            .await?;
         let db = self
             .repo
             .attach_file(entry_id, file_id, file_name, user_id)
@@ -771,7 +870,8 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?
             .ok_or_else(|| Status::not_found("Entry not found"))?;
-        self.assert_contributor(&budget_id, user_id, None).await?;
+        self.assert_can_edit_entry(user_id, &budget_id, &entry_id)
+            .await?;
         self.repo
             .remove_attachment(attachment_id)
             .await
@@ -796,5 +896,22 @@ impl EntryBiz {
             .await
             .map_err(Self::internal)?;
         Ok(rows.into_iter().map(map_attachment).collect())
+    }
+}
+
+impl crate::manager::scheduler::RecurringGuard for EntryBiz {
+    /// Same rule as recording an entry by hand (plan 2026-12-01 M0.2, R5): the template's
+    /// creator must still be Contributor or above, and the budget type must accept manual
+    /// entries. Any error (budget gone, network) skips this tick for the template.
+    fn allows<'a>(
+        &'a self,
+        budget_id: &'a str,
+        user_id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.assert_manual_entry_allowed(budget_id, user_id, None)
+                .await
+                .is_ok()
+        })
     }
 }
